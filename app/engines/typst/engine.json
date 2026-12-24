@@ -1,0 +1,16 @@
+{
+  "name": "typst",
+  "title": "Typst",
+  "kind": "bindgen",
+  "what": "Typesetting: Typst markup in, PDF out, with CeTZ diagrams and plots.",
+  "host": "auto",
+  "wasm": "typst_ts_web_compiler_bg.wasm",
+  "glue": "typst_ts_web_compiler.mjs",
+  "door": "door.js",
+  "version": "typst.ts 0.7.0 (Typst 0.14.2)",
+  "source": "npm @myriaddreamin/typst-ts-web-compiler 0.7.0; fonts from github.com/typst/typst-assets",
+  "assets": [
+    "fonts",
+    "packages"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "name": "foundry",
+  "version": "0.1.0",
+  "staged": "2026-12-24",
+  "content": "3faf78ce6a1339f3c8ac",
+  "pieces": [
+    "LICENSE",
+    "THIRD_PARTY.md",
+    "engines/typst",
+    "foundry/__init__.py",
+    "foundry/contracts.py",
+    "foundry/engine_folders.py",
+    "foundry/host_jsc.py",
+    "foundry/host_wk.py",
+    "foundry/scripts.py",
+    "foundry/wasi_shim.py",
+    "licences"
+  ]
+}
