@@ -1,8 +1,8 @@
 {
   "name": "foundry",
-  "version": "0.1.0",
-  "staged": "2026-12-24",
-  "content": "3faf78ce6a1339f3c8ac",
+  "version": "0.2.0",
+  "staged": "2026-12-25",
+  "content": "4516aab1819d0680c7f3",
   "pieces": [
     "LICENSE",
     "THIRD_PARTY.md",

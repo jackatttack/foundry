@@ -39,6 +39,29 @@ function wasmkitCreateWasi(opts) {
     return '/' + stack.join('/');
   }
 
+  // The file made longer, with room to spare, so many small writes stay quick.
+  function grownTo(bytes, length) {
+    if (bytes.byteOffset === 0 && bytes.buffer.byteLength >= length) {
+      return new Uint8Array(bytes.buffer, 0, length);
+    }
+    var roomier = new Uint8Array(new ArrayBuffer(Math.max(length, bytes.length * 2)), 0, length);
+    roomier.set(bytes, 0);
+    return roomier;
+  }
+
+  // [name, is a folder] for everything directly inside a folder, '.' and '..' first.
+  function listDir(path) {
+    var prefix = path === '/' ? '/' : path + '/';
+    var found = [['.', true], ['..', true]];
+    [[fsDirs, true], [fsFiles, false]].forEach(function (pair) {
+      Object.keys(pair[0]).forEach(function (full) {
+        var rest = full.slice(prefix.length);
+        if (full.indexOf(prefix) === 0 && rest && rest.indexOf('/') < 0) found.push([rest, pair[1]]);
+      });
+    });
+    return found;
+  }
+
   function ensureParentDirs(p) {
     var parts = normPath(p).split('/').filter(Boolean);
     var cur = '';
@@ -141,6 +164,13 @@ function wasmkitCreateWasi(opts) {
     },
     random_get: function (bufPtr, bufLen) {
       var u8 = memU8();
+      if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+        for (var at = 0; at < bufLen; at += 65536) {   // the most one request may ask for
+          var part = new Uint8Array(Math.min(65536, bufLen - at));
+          u8.set(crypto.getRandomValues(part), bufPtr + at);
+        }
+        return ESUCCESS;
+      }
       for (var i = 0; i < bufLen; i++) u8[bufPtr + i] = (Math.random() * 256) | 0;
       return ESUCCESS;
     },
@@ -202,12 +232,9 @@ function wasmkitCreateWasi(opts) {
           stderrChunks.push(chunk);
         } else if (entry.kind === 'file') {
           var cur = fsFiles[entry.path] || new Uint8Array(0);
+          if (entry.append) entry.pos = cur.length;
           var endPos = entry.pos + len;
-          if (endPos > cur.length) {
-            var grown = new Uint8Array(endPos);
-            grown.set(cur, 0);
-            cur = grown;
-          }
+          if (endPos > cur.length) cur = grownTo(cur, endPos);
           cur.set(chunk, entry.pos);
           fsFiles[entry.path] = cur;
           entry.pos = endPos;
@@ -269,8 +296,28 @@ function wasmkitCreateWasi(opts) {
     fd_sync: function (fd) { return fds[fd] ? ESUCCESS : EBADF; },
     fd_datasync: function (fd) { return fds[fd] ? ESUCCESS : EBADF; },
     fd_readdir: function (fd, bufPtr, bufLen, cookie, bufUsedPtr) {
-      memView().setUint32(bufUsedPtr, 0, true);
-      return fds[fd] ? ESUCCESS : EBADF;
+      // Entries are 24 bytes then the name. The last may be cut short: a full
+      // buffer tells the program to ask again from that entry's cookie.
+      var entry = fds[fd];
+      if (!entry) return EBADF;
+      if (entry.kind !== 'dir') return ENOTDIR;
+      var start = Number(cookie);
+      if (start === 0 || !entry.listing) entry.listing = listDir(entry.path);
+      var u8 = memU8(), used = 0;
+      for (var i = start; i < entry.listing.length && used < bufLen; i++) {
+        var name = enc.encode(entry.listing[i][0]);
+        var record = new Uint8Array(24 + name.length), head = new DataView(record.buffer);
+        head.setBigUint64(0, BigInt(i + 1), true);    // cookie of the next entry
+        head.setBigUint64(8, BigInt(1), true);        // inode, the same as filestat's
+        head.setUint32(16, name.length, true);
+        head.setUint8(20, entry.listing[i][1] ? FILETYPE_DIRECTORY : FILETYPE_REGULAR_FILE);
+        record.set(name, 24);
+        var take = Math.min(record.length, bufLen - used);
+        u8.set(record.subarray(0, take), bufPtr + used);
+        used += take;
+      }
+      memView().setUint32(bufUsedPtr, used, true);
+      return ESUCCESS;
     },
     path_open: function (dirfd, dirflags, pathPtr, pathLen, oflags, rightsBase, rightsInheriting, fdflags, fdPtr) {
       var rel = dec.decode(memU8().subarray(pathPtr, pathPtr + pathLen));
@@ -297,7 +344,7 @@ function wasmkitCreateWasi(opts) {
         fsFiles[full] = new Uint8Array(0);
       }
       var nfd = nextFd++;
-      fds[nfd] = { kind: 'file', path: full, pos: 0 };
+      fds[nfd] = { kind: 'file', path: full, pos: 0, append: (fdflags & 1) !== 0 };
       memView().setUint32(fdPtr, nfd, true);
       return ESUCCESS;
     },

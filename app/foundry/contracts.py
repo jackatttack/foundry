@@ -13,6 +13,8 @@ engine's files and engine.py (its friendly helpers). engine.json fields:
              "module": glue is an ES module that loads its own wasm (e.g.
              YoWASP Clang); its exports go to the door. wk host, scheme mode only
              "wasi": a WASI command-line program (foundry.wasi.run)
+             "app": a whole built website, opened in an editorkit window
+             (foundry.apps). It has a page and no wasm or door of its own
              "web": a script for WebView pages (Three.js, Phaser). Foundry
              never starts it, so it has no wasm or door
     host     the host foundry.call uses: "jsc", "wk" or "auto" (default: wk
@@ -21,6 +23,12 @@ engine's files and engine.py (its friendly helpers). engine.json fields:
     glue     file name of the glue .js (bindgen and module)
     door     file name of the door script (default door.js)
     script   file name of the page script (web only)
+    page     the page an app starts at (app only, default index.html)
+    emoji    the app's mark in its window (app only)
+    width    the least width the app is laid out for, in points: a narrower
+             window shows it scaled down. 0 uses the window's own (app only)
+    threads  true gives the engine's page wasm threads (shared memory and
+             workers). wk host, scheme mode only
     version  upstream version, for people
     source   where the build comes from, for people
     assets   optional list of extra files in the folder (fonts, data),
@@ -36,6 +44,7 @@ The door script defines two functions, which run inside the host:
         wait for a Promise to settle before the engine counts as started.
     wasmkitHandle(state, op, args) -> result
         every call. args is an object; result must be JSON-able; throw to fail.
+        It may return a Promise (or be an async function): Python waits for it.
 
 (The door functions keep their wasmkit names, so every door still works.)
 
@@ -46,7 +55,8 @@ Every call crosses back to Python as a reply:
 from dataclasses import dataclass
 from typing import Optional
 
-KINDS = ('bindgen', 'plain', 'wasi', 'module', 'web')
+KINDS = ('bindgen', 'plain', 'wasi', 'module', 'web', 'app')
+PAGE_KINDS = ('web', 'app')     # pages load these; no host ever starts them
 
 
 @dataclass(frozen=True)
@@ -64,6 +74,10 @@ class EngineSpec:
     what: str = ''              # one line on what it does, for people
     host: str = ''              # host foundry.call uses; '' means the default for its kind
     script_path: Optional[str] = None   # absolute path of the page script (web only)
+    page_path: Optional[str] = None     # absolute path of the first page (app only)
+    emoji: str = ''             # its mark in its window (app only)
+    width: int = 0              # least layout width in points, 0 for the window's (app only)
+    threads: bool = False       # its page is isolated, so wasm threads work (wk only)
 
 
 class FoundryError(Exception):

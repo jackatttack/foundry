@@ -2,7 +2,7 @@
 
 Compiled engines that run inside Pythonista on iPhone and iPad.
 
-This first release holds one engine: **Typst**, which turns markup into PDFs,
+It holds one engine: **Typst**, which turns markup into PDFs,
 fully offline, with CeTZ for diagrams.
 
 ```python

@@ -27,6 +27,20 @@ WASM_MAGIC = b'\0asm'   # every wasm module starts with these four bytes
 PROBLEMS = {}           # name -> error text, for engine folders that did not read
 
 
+def files_under(folder):
+    """Every plain file under folder, sorted, hidden names left out. Links are
+    never followed or listed, so nothing outside the folder can appear and
+    each file needs no path check of its own (Typst has 90 of them)."""
+    with os.scandir(folder) as entries:
+        items = sorted((entry for entry in entries if not entry.name.startswith('.')),
+                       key=lambda entry: entry.name)
+    found = [entry.path for entry in items if entry.is_file(follow_symlinks=False)]
+    for entry in items:
+        if entry.is_dir(follow_symlinks=False):
+            found += files_under(entry.path)
+    return found
+
+
 def find_engines():
     """Every engine on disk that reads cleanly, by name."""
     found = {}
@@ -108,13 +122,7 @@ def load_spec(folder):
         full = local_path(asset, 'asset')
         if os.path.isdir(full):
             # A folder brings every file under it (hidden files left out).
-            for root, subfolders, files in os.walk(full):
-                subfolders[:] = sorted(name for name in subfolders if not name.startswith('.'))
-                for filename in sorted(files):
-                    if not filename.startswith('.'):
-                        item = os.path.join(root, filename)
-                        relative = os.path.relpath(item, folder)
-                        asset_paths.append(local_path(relative, 'asset'))
+            asset_paths += files_under(full)
         elif os.path.isfile(full):
             asset_paths.append(full)
         else:
@@ -130,7 +138,14 @@ def load_spec(folder):
         asset_paths=tuple(asset_paths),
         what=str(data.get('what', '')),
         host=str(data.get('host', '')),
+        threads=data.get('threads') is True,
+        emoji=str(data.get('emoji', '')),
+        width=int(data.get('width') or 0),
     )
+
+    if kind == 'app':
+        return EngineSpec(wasm_path=None, door_path=None, glue_path=None,
+                          page_path=file_named('page', 'index.html'), **common)
 
     if kind == 'web':
         return EngineSpec(wasm_path=None, door_path=None, glue_path=None,
@@ -150,15 +165,20 @@ def load_spec(folder):
     )
 
 
-def read_wasm(spec):
+def check_wasm(spec):
+    """Raise unless the engine's module starts like one. Reads four bytes."""
     if not spec.wasm_path:
         raise FoundryError('%s is a %s engine: it has no wasm module' % (spec.name, spec.kind))
     with open(spec.wasm_path, 'rb') as f:
-        wasm = f.read()
-    if wasm[:4] != WASM_MAGIC:
-        raise FoundryError('%s is not a wasm module (a failed download is often an HTML page)'
-                           % spec.wasm_path)
-    return wasm
+        if f.read(4) != WASM_MAGIC:
+            raise FoundryError('%s is not a wasm module (a failed download is often an HTML page)'
+                               % spec.wasm_path)
+
+
+def read_wasm(spec):
+    check_wasm(spec)
+    with open(spec.wasm_path, 'rb') as f:
+        return f.read()
 
 
 def read_text(path):

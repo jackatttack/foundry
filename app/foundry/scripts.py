@@ -106,13 +106,36 @@ globalThis.wasmkitToBase64 = function (bytes) {
   }
   return out.join('');
 };
+// The reply JSON, or a Promise of it when the door answers with a Promise.
 globalThis.wasmkitCall = function (op, argsJson) {
-  try {
-    var result = wasmkitHandle(globalThis.wasmkitState, op, JSON.parse(argsJson));
+  function good(result) {
     return JSON.stringify({ok: true, result: result === undefined ? null : result});
-  } catch (e) {
+  }
+  function bad(e) {
     return JSON.stringify({ok: false, error: String((e && e.message) || e)});
   }
+  try {
+    var result = wasmkitHandle(globalThis.wasmkitState, op, JSON.parse(argsJson));
+    if (result && typeof result.then === 'function') return result.then(good).catch(bad);
+    return good(result);
+  } catch (e) {
+    return bad(e);
+  }
+};
+// For a host that cannot be called back (jsc): the reply, or '' while it is
+// still coming, when wasmkitAnswer(id) collects it.
+globalThis.wasmkitAnswers = {};
+globalThis.wasmkitAsk = function (id, op, argsJson) {
+  var reply = wasmkitCall(op, argsJson);
+  if (typeof reply === 'string') return reply;
+  wasmkitAnswers[id] = '';
+  reply.then(function (text) { if (id in wasmkitAnswers) wasmkitAnswers[id] = text; });
+  return '';
+};
+globalThis.wasmkitAnswer = function (id, last) {
+  var text = wasmkitAnswers[id];
+  if (text || last) delete wasmkitAnswers[id];
+  return text;
 };
 '''
 
@@ -191,15 +214,44 @@ def start_js(kind, options):
     return boot + '\n' + OPEN_JS.replace('__OPTIONS__', json.dumps(options))
 
 
+# How the jsc host hands over one file: it sets wasmkitIncoming to the file's
+# base64, then runs one of these. The text never becomes script source, which
+# JavaScriptCore would keep for the life of the engine.
+TAKE_WASM_JS = 'wasmkitBytes = wasmkitDecode(wasmkitIncoming); wasmkitIncoming = null;'
+
+
+def take_asset_js(name):
+    return ('wasmkitAssets[%s] = wasmkitDecode(wasmkitIncoming); wasmkitIncoming = null;'
+            % json.dumps(name))
+
+
+def send_js(script, call_id, channel, wait=False):
+    """JS that runs script in a page and posts {id, ok, value} to channel. With
+    wait, a Promise is answered when it settles, not at once."""
+    return ('(function () {'
+            ' function post(ok, value) { window.webkit.messageHandlers.%s.postMessage('
+            'JSON.stringify({id: %d, ok: ok, value: String(value)})); }'
+            ' function fail(e) { post(false, (e && e.message) || e); }'
+            ' try { var value = (0, eval)(%s);'
+            ' if (%s && value && typeof value.then === "function")'
+            ' value.then(function (v) { post(true, v); }, fail);'
+            ' else post(true, value); } catch (e) { fail(e); } })();'
+            % (channel, call_id, json.dumps(script), 'true' if wait else 'false'))
+
+
 def jsc_scripts(kind, glue, door, wasm_base64, options, assets=None):
     """Scripts for a bare JavaScriptCore context, in order. assets is
-    {file name: base64}."""
+    {file name: base64}. With wasm_base64 None the step 'files' only makes the
+    places for them, and the host hands each file over after it."""
     steps = [
         ('polyfills', POLYFILL_JS),
         ('base64', BASE64_JS),
-        ('wasm bytes', 'var wasmkitBytes = wasmkitDecode("' + wasm_base64 + '");'),
-        ('assets', assets_js('wasmkitDecode', assets, declare=True)),
     ]
+    if wasm_base64 is None:
+        steps.append(('files', 'var wasmkitIncoming = null, wasmkitBytes = null, wasmkitAssets = {};'))
+    else:
+        steps += [('wasm bytes', 'var wasmkitBytes = wasmkitDecode("' + wasm_base64 + '");'),
+                  ('assets', assets_js('wasmkitDecode', assets, declare=True))]
     if kind == 'bindgen':
         steps.append(('glue', glue_as_script(glue)))
     elif kind == 'wasi':
@@ -233,6 +285,12 @@ WK_SCHEME_PAGE = '''<!doctype html><html><head><meta charset="utf-8"></head><bod
 <!-- wasmkit engine page (scheme mode): built by wasmkit/scripts.py and never shown. -->
 <script type="module">
 window.wasmkitReady = undefined;
+if (self.crossOriginIsolated && typeof SharedArrayBuffer === 'undefined') {
+  // WebKit hides the name on wasmkit:// pages, but shared memory works there
+  // (labs/threads_probe.py), and threaded builds look for the name.
+  globalThis.SharedArrayBuffer =
+    new WebAssembly.Memory({initial: 1, maximum: 1, shared: true}).buffer.constructor;
+}
 function wasmkitBytesFromBase64(text) {
   var raw = atob(text || '');
   var out = new Uint8Array(raw.length);
@@ -256,11 +314,15 @@ async function wasmkitCompile(name) {
   }
 }
 try {
+  // Assets are asked for all at once, while the wasm compiles.
+  const wasmkitNames = __ASSETS__;
+  const wasmkitFiles = Promise.all(wasmkitNames.map(wasmkitFetchBytes));
+  wasmkitFiles.catch(function () {});   // a failure is reported where it is awaited
   __GLUE__
   __COMPILE__
   __BOOT__
   var wasmkitAssets = {};
-  for (const name of __ASSETS__) wasmkitAssets[name] = await wasmkitFetchBytes(name);
+  (await wasmkitFiles).forEach(function (bytes, at) { wasmkitAssets[wasmkitNames[at]] = bytes; });
   var wasmkitBytes = null;
   __OPEN__
   window.wasmkitReady = 'ok';

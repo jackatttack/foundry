@@ -13,11 +13,15 @@ Every engine is a folder in foundry/engines/<name>/: engine.json
     foundry.call('ruff', 'format', code=s)  # any op, straight to the engine's door
     from foundry import ruff                # helpers by name work too
     foundry.unload()                        # close warm engines
+    foundry.warm()                          # what is open now, least recently used first
+    foundry.trim(keep=2)                    # close all but the 2 used last
 
 JavaScript itself (run, check, outline) is foundry.js: from foundry import js.
 
 Kinds: bindgen, plain, wasi and module are wasm engines, run on a host; web
 engines are scripts for WebView pages (foundry.get('three').script_url()).
+Apps are whole websites in a window (foundry.get('paint').open()); foundry.apps
+adds them.
 
 Hosts for wasm engines:
     'jsc'  JavaScriptCore inside Pythonista: synchronous, any thread, no page.
@@ -36,17 +40,17 @@ import sys
 import threading
 
 from . import engine_folders
-from .contracts import EngineSpec, FoundryError, WasmkitError
+from .contracts import PAGE_KINDS, EngineSpec, FoundryError, WasmkitError
 
 __all__ = ['Engine', 'EngineSpec', 'FoundryError', 'WasmkitError', 'HOSTS', 'engines', 'info',
-           'available', 'get', 'call', 'load', 'unload']
+           'available', 'get', 'call', 'load', 'unload', 'warm', 'trim']
 
 HOSTS = ('jsc', 'wk')
 HELPER_FILE = 'engine.py'       # an engine's friendly helpers, beside its engine.json
 DEFAULT_HOST = 'auto'
 MODULE_HOST = 'wk'              # module engines (clang, Pyodide) only run there
-PACKAGE_PARTS = ('accelerate', 'contracts', 'engine_folders', 'gpu', 'host_jsc', 'host_wk',
-                 'js', 'scripts',
+PACKAGE_PARTS = ('accelerate', 'app_page', 'app_shelf', 'apps', 'contracts', 'engine_folders', 'gpu',
+                 'host_jsc', 'host_wk', 'js', 'scripts',
                  'wasi', 'wasi_shim', 'web')   # never engine names: they are Foundry's own
 
 _warm = {}                    # (name, host, options JSON) -> Engine
@@ -89,6 +93,7 @@ class Engine:
     def __init__(self, spec, host):
         self.spec = spec      # EngineSpec: the engine's folder and files
         self.host = host      # JscHost or WkHost running it
+        self.timeout = None   # seconds one call may take; None is the host's own
 
     @property
     def timings(self):
@@ -97,7 +102,7 @@ class Engine:
 
     def call(self, op, **args):
         """Run one op; returns its result or raises FoundryError."""
-        reply = self.host.call(op, args)
+        reply = self.host.call(op, args, self.timeout)
         if not reply.get('ok'):
             raise FoundryError('%s %s failed: %s' % (self.spec.name, op, reply.get('error')))
         return reply.get('result')
@@ -175,6 +180,9 @@ def get(name):
         raise FoundryError('%r is part of Foundry itself, not an engine' % name)
     spec = info(name)
     if not os.path.isfile(os.path.join(spec.folder, HELPER_FILE)):
+        if spec.kind == 'app':
+            from .apps import App
+            return App(spec)
         return _Plain(spec)
     full = 'foundry.' + name
     module = sys.modules.get(full) or importlib.import_module(full)
@@ -186,9 +194,9 @@ def call(name, op, host=None, **args):
     """Run one op on a wasm engine, on its engine.json host unless host is
     given. Web engines have no ops: use get(name) for their script."""
     spec = info(name)
-    if spec.kind == 'web':
-        raise FoundryError('%s is a web engine with no ops: use foundry.get(%r) for its script'
-                           % (name, name))
+    if spec.kind in PAGE_KINDS:
+        raise FoundryError('%s (kind %s) has no ops: use foundry.get(%r)'
+                           % (name, spec.kind, name))
     host = host or spec.host or (MODULE_HOST if spec.kind == 'module' else DEFAULT_HOST)
     return load(name, host=host).call(op, **args)
 
@@ -218,35 +226,51 @@ def load(name, host='jsc', options=None):
         raise FoundryError('host must be auto or one of %s, not %r' % (', '.join(HOSTS), host))
     key = (name, host, json.dumps(options, sort_keys=True))
     with _warm_lock:
-        engine = _warm.get(key)
+        engine = _warm.pop(key, None)   # put back last, so _warm runs oldest use first
         if engine is not None and not engine.host.is_open():
-            del _warm[key]
             live = _live_hosts()
             if engine.host in live:
                 live.remove(engine.host)
             engine = None   # closed by a newer copy of Foundry, or unloaded: start again
         if engine is None:
             spec = engine_folders.find_engine(name)
-            if spec.kind == 'web':
-                raise FoundryError('%s is a web engine: pages load its script, Foundry never '
-                                   'starts it (foundry.get(%r).script_url())' % (name, name))
+            if spec.kind in PAGE_KINDS:
+                raise FoundryError('%s (kind %s) is not started by a host: use foundry.get(%r)'
+                                   % (name, spec.kind, name))
             if host == 'jsc':
                 from .host_jsc import JscHost as Host
             else:
                 from .host_wk import WkHost as Host
             engine = Engine(spec, Host(spec, options))
-            _warm[key] = engine
             _live_hosts().append(engine.host)
+        _warm[key] = engine
     return engine
 
 
-def unload(name=None):
-    """Close matching engines. A full unload also releases the GPU page."""
+def warm():
+    """(engine, host) for every open engine, least recently loaded first."""
     with _warm_lock:
-        keys = [key for key in _warm if name is None or key[0] == name]
-        engines = [_warm.pop(key) for key in keys]
+        return [(key[0], key[1]) for key, engine in _warm.items() if engine.host.is_open()]
+
+
+def trim(keep=2):
+    """Close all but the keep engines loaded last, to give memory back. Only
+    call it between jobs: an engine something is still using would close too."""
+    if keep < 0:
+        raise FoundryError('keep must be 0 or more, not %r' % keep)
+    with _warm_lock:
+        keys = list(_warm)[:max(0, len(_warm) - keep)]
+    errors = _close_engines(keys)
+    if errors:
+        raise FoundryError('trim failed: ' + ' | '.join(errors))
+
+
+def _close_engines(keys):
+    """Close these warm engines; the errors met, as text."""
+    with _warm_lock:
+        closing = [_warm.pop(key) for key in keys if key in _warm]
     errors = []
-    for engine in engines:
+    for engine in closing:
         try:
             engine.close()
         except Exception as error:
@@ -255,6 +279,14 @@ def unload(name=None):
             live = _live_hosts()
             if engine.host in live:
                 live.remove(engine.host)
+    return errors
+
+
+def unload(name=None):
+    """Close matching engines. A full unload also releases the GPU page."""
+    with _warm_lock:
+        keys = [key for key in _warm if name is None or key[0] == name]
+    errors = _close_engines(keys)
     gpu_module = sys.modules.get(__name__ + '.gpu')
     if name is None and gpu_module is not None:
         try:

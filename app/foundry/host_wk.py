@@ -13,8 +13,12 @@ Loading (LOAD_MODE, 2026-12-05):
   from the engine's own folder, and the page fetches the wasm (streamed into
   compileStreaming), the glue and the assets by URL. Nothing is inlined, so
   engine size stops mattering: ty ready in 187 ms instead of 429 ms
-  (labs/scheme_probe.py).
+  (labs/scheme_probe.py). Files are mapped from disk, never read into Python.
 - 'inline': the wasm and assets base64 inside the page, the old way.
+
+Threads: an engine with "threads": true gets its page from wasmkit:// too,
+with the headers that make WebKit allow shared memory. Its workers must be
+files in the engine folder: a blob worker loses the isolation.
 
 Waiting for WebKit means waiting on the UI thread, so WkHost refuses to start
 or call on the UI thread: use it from a background thread (a hand run,
@@ -62,10 +66,23 @@ REPLY_SLOT = '_wasmkit_reply'                     # builtins attributes the clas
 SCHEME_SLOT = '_wasmkit_scheme'
 DELEGATE_SLOT = '_wasmkit_page_died'
 SCHEME_ROOTS_SLOT = '_wasmkit_scheme_roots'       # builtins: {engine name: folder}
+THREAD_PAGES_SLOT = '_foundry_thread_pages'       # builtins: {engine name: its page's HTML, or
+                                                  # '' for an app, whose page is a file}
+THREAD_PAGE = 'foundry-page.html'                 # where that page is served
+MAPPED_IF_SAFE = 1                                # NSDataReadingMappedIfSafe
+ISOLATION_HEADERS = {'Cross-Origin-Opener-Policy': 'same-origin',
+                     'Cross-Origin-Embedder-Policy': 'require-corp',
+                     'Cross-Origin-Resource-Policy': 'same-origin'}
 LIVE_PAGES_SLOT = '_wasmkit_live_pages'           # builtins: {web view pointer: WkHost}
 MIME_TYPES = {'.wasm': 'application/wasm', '.js': 'text/javascript',
               '.mjs': 'text/javascript', '.json': 'application/json',
-              '.html': 'text/html', '.txt': 'text/plain', '.ttf': 'font/ttf',
+              '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8',
+              '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml',
+              '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+              '.gif': 'image/gif', '.webp': 'image/webp', '.ico': 'image/x-icon',
+              '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg',
+              '.mp4': 'video/mp4', '.webmanifest': 'application/manifest+json',
+              '.woff': 'font/woff', '.txt': 'text/plain', '.ttf': 'font/ttf',
               '.otf': 'font/otf', '.woff2': 'font/woff2'}
 
 _pending = {}                 # call id -> {'done': Event, 'reply': dict}
@@ -128,9 +145,10 @@ def reply_handler_class():
                              protocols=['WKScriptMessageHandler'])
 
 
-def evaluate(web, script, timeout=None):
+def evaluate(web, script, timeout=None, wait=False):
     """Run script in the page and wait for its value, always a string.
-    timeout None means CALL_TIMEOUT as it is now (callers may raise it)."""
+    timeout None means CALL_TIMEOUT as it is now (callers may raise it). With
+    wait, a script that gives a Promise is answered when it settles."""
     if on_ui_thread():
         raise WasmkitError('WebKit replies require a background thread')
     timeout = CALL_TIMEOUT if timeout is None else timeout
@@ -139,11 +157,7 @@ def evaluate(web, script, timeout=None):
         _last_call_id[0] += 1
         call_id = _last_call_id[0]
         waiter = {'done': threading.Event()}
-    wrapped = ('(function () { var reply;'
-               ' try { reply = {id: %d, ok: true, value: String((0, eval)(%s))}; }'
-               ' catch (e) { reply = {id: %d, ok: false, value: String((e && e.message) || e)}; }'
-               ' window.webkit.messageHandlers.%s.postMessage(JSON.stringify(reply)); })();'
-               % (call_id, json.dumps(script), call_id, REPLY_CHANNEL))
+    wrapped = scripts.send_js(script, call_id, REPLY_CHANNEL, wait)
 
     @on_main_thread
     def send():
@@ -180,29 +194,45 @@ def scheme_file(url_text):
     return path
 
 
-def serve(task):
-    """Answer one page request from disk (runs on the UI thread): a response,
-    the data in chunks, then finish. A failed read answers 500, never hangs."""
+def scheme_answer(url_text):
+    """(status, NSData, MIME type, extra headers) for one page request."""
     from objc_util import ObjCClass, ns
-    url = task.request().URL()
+    engine, _, name = url_text.split('://', 1)[-1].split('?', 1)[0].partition('/')
+    page = shared(THREAD_PAGES_SLOT).get(engine)
+    extra = {} if page is None else ISOLATION_HEADERS
     try:
-        path = scheme_file(str(url.absoluteString()))
+        if page and name == THREAD_PAGE:
+            return 200, ns(page.encode('utf-8')), 'text/html; charset=utf-8', extra
+        path = scheme_file(url_text)
         if path is None:
-            status, data, mime = 404, b'not found', 'text/plain'
-        else:
-            with open(path, 'rb') as handle:
-                data = handle.read()
-            status = 200
-            mime = MIME_TYPES.get(os.path.splitext(path)[1].lower(), 'application/octet-stream')
+            return 404, ns(b'not found'), 'text/plain', extra
+        data = ObjCClass('NSData').dataWithContentsOfFile_options_error_(
+            path, MAPPED_IF_SAFE, None)
+        if data is None:
+            return 500, ns(b'cannot read the file'), 'text/plain', extra
+        mime = MIME_TYPES.get(os.path.splitext(path)[1].lower(), 'application/octet-stream')
+        return 200, data, mime, extra
     except Exception as error:
-        status, data, mime = 500, str(error).encode('utf-8'), 'text/plain'
-    headers = {'Content-Type': mime, 'Content-Length': str(len(data)),
+        return 500, ns(str(error).encode('utf-8')), 'text/plain', extra
+
+
+def serve(task):
+    """Answer one page request (runs on the UI thread): a response, the data in
+    chunks, then finish. A failed read answers 500, never hangs. The file is
+    mapped, so a chunk is only in memory while WebKit takes it."""
+    from objc_util import NSRange, ObjCClass, ns
+    url = task.request().URL()
+    status, data, mime, extra = scheme_answer(str(url.absoluteString()))
+    size = int(data.length())
+    headers = {'Content-Type': mime, 'Content-Length': str(size),
                'Access-Control-Allow-Origin': '*'}
+    headers.update(extra)
     response = ObjCClass('NSHTTPURLResponse').alloc().initWithURL_statusCode_HTTPVersion_headerFields_(
         url, status, ns('HTTP/1.1'), ns(headers))
     task.didReceiveResponse_(response)
-    for start in range(0, len(data), CHUNK_BYTES):
-        task.didReceiveData_(ns(data[start:start + CHUNK_BYTES]))
+    for start in range(0, size, CHUNK_BYTES):
+        part = NSRange(start, min(CHUNK_BYTES, size - start))
+        task.didReceiveData_(data.subdataWithRange_(part))
     task.didFinish()
 
 
@@ -276,8 +306,15 @@ class WkHost:
         self._died = False
         self._delegate = None     # WebKit holds its navigation delegate weakly: keep it here
         started = time.perf_counter()
+        if spec.threads and LOAD_MODE != 'scheme':
+            raise WasmkitError('%s uses threads, so it needs host_wk.LOAD_MODE = "scheme"'
+                               % spec.name)
         if LOAD_MODE == 'scheme':
             page, base_url = self._scheme_page(options)
+            if spec.threads:
+                shared(THREAD_PAGES_SLOT)[spec.name] = page
+            else:
+                shared(THREAD_PAGES_SLOT).pop(spec.name, None)
         else:
             page, base_url = self._inline_page(options), None
         self.timings['page_ms'] = ms_since(started)
@@ -294,8 +331,13 @@ class WkHost:
             web = ObjCClass('WKWebView').alloc().initWithFrame_configuration_(frame, config)
             delegate = navigation_delegate_class().new()
             web.setNavigationDelegate_(delegate)
-            base = ObjCClass('NSURL').URLWithString_(base_url) if base_url else None
-            web.loadHTMLString_baseURL_(page, base)
+            NSURL = ObjCClass('NSURL')
+            if spec.threads:
+                web.loadRequest_(ObjCClass('NSURLRequest').requestWithURL_(
+                    NSURL.URLWithString_(base_url + THREAD_PAGE)))
+            else:
+                web.loadHTMLString_baseURL_(
+                    page, NSURL.URLWithString_(base_url) if base_url else None)
             holder['web'], holder['delegate'] = web, delegate
 
         create()
@@ -325,10 +367,7 @@ class WkHost:
     def _scheme_page(self, options):
         """(page, base URL): the page fetches the engine's files by URL."""
         spec = self.spec
-        with open(spec.wasm_path, 'rb') as handle:
-            if handle.read(4) != engine_folders.WASM_MAGIC:
-                raise WasmkitError('%s is not a wasm module (a failed download is often an '
-                                   'HTML page)' % spec.wasm_path)
+        engine_folders.check_wasm(spec)
         shared(SCHEME_ROOTS_SLOT)[spec.name] = spec.folder
         door = engine_folders.read_text(spec.door_path) if spec.door_path else None
 
@@ -364,7 +403,7 @@ class WkHost:
         self._died = True
         self._web = None
 
-    def call(self, op, args):
+    def call(self, op, args, timeout=None):
         if self._web is None:
             if self._died:
                 raise WasmkitError('%s engine page died (iOS reclaimed WebKit), so no answer '
@@ -374,7 +413,7 @@ class WkHost:
             raise WasmkitError('the wk host cannot be called on the UI thread; '
                                'call it from a background thread, or use host="jsc"')
         script = 'wasmkitCall(%s, %s)' % (json.dumps(op), json.dumps(json.dumps(args)))
-        return json.loads(evaluate(self._web, script))
+        return json.loads(evaluate(self._web, script, timeout, wait=True))
 
     def close(self):
         from objc_util import on_main_thread
